@@ -1,0 +1,5 @@
+# Baselined historical finding. The key was committed in v0-vulnerable, then
+# removed from source and (in a real incident) ROTATED at the provider.
+# Rewriting public history does not un-leak a secret: rotation is the fix,
+# the baseline only stops the historical commit re-failing every build.
+4cba2d89fa6db4c049249e18a6800f159ef58e65:app/app.py:generic-api-key:29
