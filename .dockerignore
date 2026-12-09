@@ -1,0 +1,6 @@
+.git
+tests
+evidence
+docs
+*.sarif
+__pycache__

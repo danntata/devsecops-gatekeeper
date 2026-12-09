@@ -1,0 +1,217 @@
+# DevSecOps-Gatekeeper: shift-left security pipeline.
+# Every scanner runs in parallel so one run shows ALL findings; the final
+# "security-gate" job turns the individual results into one pass/fail verdict.
+#
+# Supply-chain hardening applied to the pipeline itself:
+#   * third-party actions pinned to full commit SHAs (tags can be moved)
+#   * scanner container images pinned by sha256 digest
+#   * least-privilege GITHUB_TOKEN (read-only by default)
+name: ci-pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.11"
+  IMAGE: gatekeeper:${{ github.sha }}
+  SEMGREP_IMAGE: semgrep/semgrep@sha256:ae27024c16f7848cdbfd49c24ed0b78b13f13b85fcd7b87c679aaa8b0c0dce98  # 1.99.0
+  TRIVY_IMAGE: aquasec/trivy@sha256:ab70a02200597efa04748f210f793936eb647cbcdb0ea69cc30b226d6f5a22c7     # 0.58.1
+  GITLEAKS_IMAGE: zricethezav/gitleaks@sha256:0e99e8821643ea5b235718642b93bb32486af9c8162c8b8731f7cbdc951a7f46  # v8.21.2
+  ZAP_IMAGE: ghcr.io/zaproxy/zaproxy@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c  # stable
+
+jobs:
+  # ---------------------------------------------------------------- Job 1
+  test-and-lint:
+    name: "1 · Unit tests, lint & Bandit"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - name: Lint (ruff)
+        run: ruff check app tests
+      - name: Unit tests (pytest)
+        run: pytest -q --junitxml=reports/junit.xml
+      - name: Bandit SAST (fail on medium+ severity)
+        run: |
+          mkdir -p reports
+          bandit -r app -f json -o reports/bandit.json --exit-zero
+          bandit -r app -ll
+      - uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b # v4.5.0
+        if: always()
+        with:
+          name: unit-and-bandit-reports
+          path: reports/
+
+  # ---------------------------------------------------------------- Job 2
+  secrets-scan:
+    name: "2 · Secret scanning (Gitleaks)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0   # scan full history, not just the tip
+      - name: Gitleaks (full git history)
+        run: |
+          mkdir -p reports && chmod 777 reports
+          docker run --rm -v "$PWD:/repo" -w /repo "$GITLEAKS_IMAGE" \
+            git --redact --verbose --report-format sarif --report-path reports/gitleaks.sarif .
+      - uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b # v4.5.0
+        if: always()
+        with:
+          name: gitleaks-report
+          path: reports/
+
+  # ---------------------------------------------------------------- Job 3
+  sast-semgrep:
+    name: "3 · SAST (Semgrep)"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write   # upload SARIF to the Security tab
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Semgrep scan
+        run: |
+          mkdir -p reports && chmod 777 reports
+          docker run --rm -v "$PWD:/src" -w /src "$SEMGREP_IMAGE" \
+            semgrep scan --config p/python --config p/flask --metrics=off \
+            --sarif-output=reports/semgrep.sarif --json-output=reports/semgrep.json
+      - name: Quality gate - fail on any ERROR severity finding
+        run: |
+          python3 - <<'PY'
+          import json, sys
+          results = json.load(open("reports/semgrep.json"))["results"]
+          errors = [r for r in results if r["extra"]["severity"] == "ERROR"]
+          print(f"Semgrep: {len(results)} findings, {len(errors)} ERROR")
+          for r in errors:
+              print(f"  ERROR {r['check_id'].split('.')[-1]} {r['path']}:{r['start']['line']}")
+          sys.exit(1 if errors else 0)
+          PY
+      - name: Upload SARIF to GitHub code scanning
+        if: always() && github.event.repository.private == false
+        uses: github/codeql-action/upload-sarif@df409f7d9260372bd5f19e5b04e83cb3c43714ae # v3.27.9
+        with:
+          sarif_file: reports/semgrep.sarif
+          category: semgrep
+      - uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b # v4.5.0
+        if: always()
+        with:
+          name: semgrep-report
+          path: reports/
+
+  # ---------------------------------------------------------------- Job 4
+  sca-dependencies:
+    name: "4 · SCA (pip-audit + Trivy fs)"
+    runs-on: ubuntu-latest
+    env:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: pip-audit (OSV / PyPI advisory DB) - report
+        run: |
+          pip install pip-audit==2.7.3
+          mkdir -p reports
+          pip-audit -r requirements.txt --format json -o reports/pip-audit.json || true
+          pip-audit -r requirements.txt --format markdown >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Trivy filesystem scan - gate on HIGH/CRITICAL
+        run: |
+          docker run --rm -v "$PWD:/src" "$TRIVY_IMAGE" fs --scanners vuln \
+            --severity HIGH,CRITICAL --exit-code 1 /src
+      - name: Snyk (optional - runs only if SNYK_TOKEN secret is set)
+        if: env.SNYK_TOKEN != ''
+        run: |
+          pip install -r requirements.txt
+          npx --yes snyk@1.1294.3 test --file=requirements.txt --severity-threshold=critical
+      - uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b # v4.5.0
+        if: always()
+        with:
+          name: sca-report
+          path: reports/
+
+  # ---------------------------------------------------------------- Job 5
+  container-scan:
+    name: "5 · Container build & scan (Trivy)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Build image
+        run: docker build -t "$IMAGE" .
+      - name: Trivy image scan - gate on fixable HIGH/CRITICAL
+        run: |
+          mkdir -p reports && chmod 777 reports
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD/reports:/reports" \
+            "$TRIVY_IMAGE" image --format table --output /reports/trivy-image.txt "$IMAGE"
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            "$TRIVY_IMAGE" image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "$IMAGE"
+      - uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b # v4.5.0
+        if: always()
+        with:
+          name: trivy-image-report
+          path: reports/
+
+  # ---------------------------------------------------------------- Job 6
+  dast-zap:
+    name: "6 · DAST (OWASP ZAP baseline)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Deploy ephemeral app container
+        run: |
+          docker build -t "$IMAGE" .
+          docker run -d --name app -p 5000:5000 "$IMAGE"
+          for i in $(seq 1 30); do curl -fs http://localhost:5000/health && break; sleep 1; done
+      - name: ZAP baseline scan (FAIL rules defined in zap/rules.tsv)
+        run: |
+          mkdir -p reports && chmod 777 reports
+          docker run --rm --network host -v "$PWD/zap:/zap/rules:ro" -v "$PWD/reports:/zap/wrk:rw" \
+            "$ZAP_IMAGE" zap-baseline.py -t http://localhost:5000 \
+            -c /zap/rules/rules.tsv -r zap-report.html -J zap-report.json -I
+      - name: Stop app
+        if: always()
+        run: docker logs app; docker rm -f app
+      - uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b # v4.5.0
+        if: always()
+        with:
+          name: zap-report
+          path: reports/
+
+  # ---------------------------------------------------------------- Gate
+  security-gate:
+    name: "Security gate"
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [test-and-lint, secrets-scan, sast-semgrep, sca-dependencies, container-scan, dast-zap]
+    steps:
+      - name: Summarise and enforce
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["RESULTS"])
+          icon = {"success": "✅", "failure": "❌", "cancelled": "⚪", "skipped": "⚪"}
+          lines = ["## Security gate", "", "| Stage | Result |", "|---|---|"]
+          lines += [f"| {k} | {icon.get(v['result'], '?')} {v['result']} |" for k, v in needs.items()]
+          blocked = [k for k, v in needs.items() if v["result"] != "success"]
+          lines += ["", f"**Verdict: {'BLOCKED - ' + ', '.join(blocked) if blocked else 'PASSED - safe to merge'}**"]
+          open(os.environ["GITHUB_STEP_SUMMARY"], "a").write("\n".join(lines) + "\n")
+          print("\n".join(lines))
+          sys.exit(1 if blocked else 0)
+          PY
