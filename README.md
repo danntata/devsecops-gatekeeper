@@ -59,8 +59,8 @@ flowchart LR
 
 | | Commit | Result | Detail |
 |---|---|---|---|
-| 🔴 **Before** | tag `v0-vulnerable` | **BLOCKED at 6 of 6 gated stages** | [Pipeline run](EVIDENCE_RED_RUN) |
-| 🟢 **After** | `fix/remediate-findings` PR | **PASSED** | [Pull request](EVIDENCE_PR) · [Pipeline run](EVIDENCE_GREEN_RUN) |
+| 🔴 **Before** | tag `v0-vulnerable` | **BLOCKED at 6 of 6 gated stages** | [Pipeline run](https://github.com/danntata/devsecops-gatekeeper/actions/runs/48413617797) |
+| 🟢 **After** | `fix/remediate-findings` PR | **PASSED** | [Pull request](https://github.com/danntata/devsecops-gatekeeper/pull/1) · [Pipeline run](https://github.com/danntata/devsecops-gatekeeper/actions/runs/48413899907) |
 
 What the red run caught: 5 Semgrep ERRORs (SQLi ×2, command injection ×3),
 5 Bandit Medium/High issues, 1 leaked API key, 11 HIGH dependency CVEs, 15 HIGH
