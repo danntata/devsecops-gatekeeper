@@ -1,32 +1,49 @@
 """Gatekeeper demo app: a tiny internal 'account lookup' service.
 
-WARNING: this version is INTENTIONALLY VULNERABLE. It exists so the CI
-pipeline has real findings to catch. Never deploy it.
+This is the REMEDIATED version. Each fix maps to a finding raised by the
+pipeline against tag `v0-vulnerable` (see docs/REMEDIATION.md):
 
-Planted flaws (each one is caught by a pipeline stage):
-  * Hardcoded secrets                    -> Gitleaks / Bandit / Semgrep
-  * SQL injection in /login and /account -> Semgrep / Bandit
-  * Reflected XSS in /search             -> Semgrep / ZAP
-  * OS command injection in /ping        -> Semgrep / Bandit
-  * Debug mode + bind on 0.0.0.0         -> Bandit
-  * Outdated dependencies                -> pip-audit / Trivy
+  * Secrets come from the environment, never from source      (Gitleaks/Bandit)
+  * All SQL uses bound parameters                              (Semgrep/Bandit)
+  * HTML is rendered through auto-escaping Jinja templates     (Semgrep/ZAP)
+  * /ping validates input and never invokes a shell            (Semgrep/Bandit)
+  * Passwords are stored as salted hashes, not plaintext
+  * Security headers on every response                         (ZAP)
+  * No debug server - served by gunicorn in the container      (Bandit)
 """
+import ipaddress
 import os
+import secrets
 import sqlite3
-import subprocess
+import subprocess  # nosec B404 - used with a fixed argv and validated input only
 
-from flask import Flask, request
+from flask import Flask, abort, render_template, request
+from werkzeug.security import check_password_hash
 
 from app.db import DB_PATH, init_db
 
 app = Flask(__name__)
+# Secret supplied at runtime (e.g. from a secrets manager); random per-process fallback.
+app.config["SECRET_KEY"] = os.environ.get("GATEKEEPER_SECRET_KEY") or secrets.token_hex(32)
 
-# VULN: hardcoded credentials (AWS's documented example key, not a real one)
-app.config["SECRET_KEY"] = "super-secret-dev-key-123"
-AWS_ACCESS_KEY_ID = "AKIAIOSFODNN7EXAMPLE"
-AWS_SECRET_ACCESS_KEY = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-# VULN: fabricated (never valid) payment-gateway key in a realistic format
-payments_api_key = "pk_9f8Kq2LxZ7vT4mNp1RsW6yHb3JcD5eGaQ0"
+SECURITY_HEADERS = {
+    "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "geolocation=(), camera=(), microphone=()",
+    "Cross-Origin-Resource-Policy": "same-origin",
+    "Cross-Origin-Embedder-Policy": "require-corp",
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Cache-Control": "no-store",
+}
+
+
+@app.after_request
+def set_security_headers(response):
+    """Attach defensive HTTP headers to every response, including errors."""
+    response.headers.update(SECURITY_HEADERS)
+    return response
 
 
 def get_conn():
@@ -37,7 +54,7 @@ def get_conn():
 @app.route("/")
 def index():
     """Landing page."""
-    return "<h1>Gatekeeper Account Service</h1><p>Try /search?q=alice</p>"
+    return render_template("index.html")
 
 
 @app.route("/health")
@@ -48,25 +65,27 @@ def health():
 
 @app.route("/login", methods=["POST"])
 def login():
-    """Authenticate a user. VULN: SQL built with string formatting."""
+    """Authenticate a user with a parameterised query and hashed passwords."""
     username = request.form.get("username", "")
     password = request.form.get("password", "")
-    query = "SELECT id FROM users WHERE username = '%s' AND password = '%s'" % (
-        username,
-        password,
+    row = (
+        get_conn()
+        .execute("SELECT id, password_hash FROM users WHERE username = ?", (username,))
+        .fetchone()
     )
-    row = get_conn().execute(query).fetchone()
-    if row:
+    if row and check_password_hash(row[1], password):
         return {"result": "welcome", "user_id": row[0]}
     return {"result": "denied"}, 401
 
 
-@app.route("/account/<account_id>")
-def account(account_id):
-    """Look up an account balance. VULN: f-string SQL."""
-    cur = get_conn().cursor()
-    cur.execute(f"SELECT owner, balance FROM accounts WHERE id = {account_id}")
-    row = cur.fetchone()
+@app.route("/account/<int:account_id>")
+def account(account_id: int):
+    """Look up an account balance. The int converter + bound parameter block SQLi."""
+    row = (
+        get_conn()
+        .execute("SELECT owner, balance FROM accounts WHERE id = ?", (account_id,))
+        .fetchone()
+    )
     if not row:
         return {"error": "not found"}, 404
     return {"owner": row[0], "balance": row[1]}
@@ -74,19 +93,21 @@ def account(account_id):
 
 @app.route("/search")
 def search():
-    """Search page. VULN: reflects user input without escaping (XSS)."""
-    q = request.args.get("q", "")
-    return f"<h2>Results for: {q}</h2><p>No matches.</p>"
+    """Search page. Jinja auto-escaping neutralises reflected XSS."""
+    return render_template("search.html", q=request.args.get("q", "")[:100])
 
 
 @app.route("/ping")
 def ping():
-    """Network diagnostic. VULN: shell=True with user input."""
-    host = request.args.get("host", "127.0.0.1")
-    out = subprocess.check_output("ping -c 1 " + host, shell=True)
-    return {"output": out.decode()}
+    """Network diagnostic: only literal IP addresses, no shell."""
+    try:
+        host = str(ipaddress.ip_address(request.args.get("host", "127.0.0.1")))
+    except ValueError:
+        abort(400, "host must be an IP address")
+    result = subprocess.run(  # nosec B603 - fixed argv, validated IP, no shell
+        ["ping", "-c", "1", "-W", "2", host], capture_output=True, text=True, timeout=5, check=False
+    )
+    return {"output": result.stdout}
 
 
-if __name__ == "__main__":
-    init_db()
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=True)
+init_db()
